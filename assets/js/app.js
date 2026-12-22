@@ -417,14 +417,18 @@ async function deleteChannel(c) {
 }
 function channelModal(c = null) {
   const edit = !!c;
+  const donors = S.channels.filter(x => x.client_id_hint && (!c || x.id !== c.id));
   const m = modal({
     title: edit ? h(c.title) : t('add_channel'), icon: edit ? 'edit' : 'plus',
     wide: true,
     body: `
       <div class="grid g2" style="align-items:start">
         <form class="form" id="chForm" autocomplete="off">
-          <label class="field"><span>Client ID</span><input name="client_id" dir="ltr" placeholder="${edit ? h(c.client_id_hint || '') + ' — ' + t('keep_current') : 'xxxx.apps.googleusercontent.com'}" ${edit ? '' : 'required'}></label>
-          <label class="field"><span>Client Secret</span><input name="client_secret" type="password" dir="ltr" placeholder="${edit ? t('keep_current') : 'GOCSPX-…'}" ${edit ? '' : 'required'}></label>
+          ${donors.length ? `<label class="field"><span>${ic('copy', 'sm')}${t('reuse_client')}</span><select name="copy_from" id="chCopy"><option value="">${t('reuse_none')}</option>${donors.map(d => `<option value="${d.id}">${h(d.title || t('new_channel'))} — ${h(d.client_id_hint || '')}</option>`).join('')}</select><small>${t('reuse_client_hint')}</small></label>` : ''}
+          <div id="chOwnCreds" class="form" style="gap:16px">
+          <label class="field"><span>Client ID</span><input name="client_id" dir="ltr" placeholder="${edit ? h(c.client_id_hint || '') + ' — ' + t('keep_current') : 'xxxx.apps.googleusercontent.com'}"></label>
+          <label class="field"><span>Client Secret</span><input name="client_secret" type="password" dir="ltr" placeholder="${edit ? t('keep_current') : 'GOCSPX-…'}"></label>
+          </div>
           <label class="field"><span>Refresh Token <span class="badge">${t('optional')}</span></span><textarea name="refresh_token" dir="ltr" rows="2" style="min-height:64px" placeholder="${edit && c.has_refresh_token ? t('keep_current') : '1//0g…'}"></textarea>
             <small>${t('refresh_hint')}</small></label>
           <div class="field"><span>${t('ai_access')}</span>
@@ -443,8 +447,10 @@ function channelModal(c = null) {
   });
   const submit = async (authorize, btn) => {
     const data = Object.fromEntries(new FormData(m.$('#chForm')).entries());
+    if (!data.copy_from) delete data.copy_from; else { delete data.client_id; delete data.client_secret; }
     if (edit) { data.id = c.id; for (const k of ['client_id', 'client_secret', 'refresh_token']) if (!data[k]) delete data[k]; }
-    if (!edit && (!data.client_id || !data.client_secret)) { toast(t('need_client'), 'err'); return; }
+    if (!edit && !data.copy_from && (!data.client_id || !data.client_secret)) { toast(t('need_client'), 'err'); return; }
+    if (edit && data.copy_from && c.has_refresh_token && !await confirmDlg(t('reuse_client'), t('reuse_reauth_q'), { danger: false })) return;
     await busy(btn, async () => {
       try {
         const r = await api('channel.save', data);
@@ -457,6 +463,8 @@ function channelModal(c = null) {
       } catch (e) { toast(e.message, 'err'); }
     });
   };
+  const copySel = m.$('#chCopy');
+  if (copySel) copySel.onchange = () => { m.$('#chOwnCreds').hidden = !!copySel.value; };
   m.$('#chSave').onclick = (e) => submit(false, e.currentTarget);
   m.$('#chSaveAuth').onclick = (e) => submit(true, e.currentTarget);
 }

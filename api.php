@@ -73,6 +73,21 @@ try {
             foreach (['client_id', 'notes', 'color'] as $k) if (isset($in[$k])) $data[$k] = trim((string)$in[$k]);
             if (isset($in['ai_access']) && in_array($in['ai_access'], ['none', 'read', 'full'], true)) $data['ai_access'] = $in['ai_access'];
             if (!empty($in['client_secret'])) $data['client_secret_enc'] = encrypt_str(trim((string)$in['client_secret']));
+            if (!empty($in['copy_from'])) {
+                // reuse the Google OAuth client (id + secret) of another channel
+                $src = channel_get((int)$in['copy_from']);
+                if (!$src || empty($src['client_id']) || empty($src['client_secret_enc'])) throw new UserError('The selected channel has no Client ID / Secret to reuse.');
+                if ($id && (int)$src['id'] === $id) throw new UserError('Pick a different channel.');
+                $data['client_id'] = $src['client_id'];
+                $data['client_secret_enc'] = $src['client_secret_enc'];
+                if ($id && ($cur = channel_get($id)) && $cur['client_id'] !== $src['client_id']) {
+                    // a different OAuth client: the old refresh token no longer matches
+                    $data['refresh_token_enc'] = null;
+                    $data['access_token_enc'] = null;
+                    $data['token_expires'] = 0;
+                    $data['status'] = 'pending';
+                }
+            }
             if (!empty($in['refresh_token'])) {
                 $data['refresh_token_enc'] = encrypt_str(trim((string)$in['refresh_token']));
                 $data['access_token_enc'] = null;

@@ -99,6 +99,7 @@ Dashboard → **Channels → Add channel**:
 2. Get a refresh token in one of two ways:
    - **Option A (easiest):** click **Save & authorize**, sign in with the Google account that owns the channel, pick the channel (Brand Accounts are supported) and accept. The refresh token is stored automatically.
    - **Option B:** if you already have a **refresh token** (for example from the [OAuth 2.0 Playground](https://developers.google.com/oauthplayground) using your own client credentials and the scopes above), paste it and save.
+   - **Reusing credentials:** one Google Cloud OAuth client can authorize many channels. When adding another channel, choose **Use Client ID / Secret from another channel**, then **Save & authorize** and sign in with the Google account (or Brand Account) that owns the new channel. If the OAuth app is still in *Testing*, add that account as a test user first.
 3. Pick the **AI access** level:
    - **Full control**: the AI can upload, edit and delete
    - **Read only**: the AI can only view data and analytics

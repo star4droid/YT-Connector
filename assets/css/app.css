@@ -603,3 +603,4 @@ input[type=file] { padding: 8px; font-size: 13px; }
 .seg.fit::-webkit-scrollbar { display: none; }
 .media-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(180px, 46%), 1fr)); gap: 12px; }
 .media-grid .vbody { padding: 10px 12px 12px; }
+[hidden] { display: none !important; }
