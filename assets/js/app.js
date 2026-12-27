@@ -171,6 +171,7 @@ const NAV = [
   ['notebook', 'book', 'nav_notebook'],
   ['media', 'image', 'nav_media'],
   ['telegram', 'send', 'nav_telegram'],
+  ['github', 'github', 'nav_github'],
   ['connector', 'zap', 'nav_connector'],
   ['activity', 'activity', 'nav_activity'],
   ['settings', 'settings', 'nav_settings'],
@@ -210,7 +211,7 @@ function renderNav() {
     <a href="#/channels" class="${isActive('channels') ? 'active' : ''}">${ic('youtube')}<span>${t('nav_channels')}</span></a>
     <a href="#/upload" aria-label="${t('upload')}"><span class="fab">${ic('plus')}</span></a>
     <a href="#/notebook" class="${isActive('notebook') ? 'active' : ''}">${ic('book')}<span>${t('nb_short')}</span></a>
-    <button type="button" id="bbMore" class="${['media', 'telegram', 'connector', 'activity', 'settings'].includes(cur) ? 'active' : ''}">${ic('menu')}<span>${t('more')}</span></button>`;
+    <button type="button" id="bbMore" class="${['media', 'telegram', 'github', 'connector', 'activity', 'settings'].includes(cur) ? 'active' : ''}">${ic('menu')}<span>${t('more')}</span></button>`;
   $('#bbMore').onclick = openNav;
   $$('[data-t]').forEach(e => e.textContent = t(e.dataset.t));
   paintChrome();
@@ -236,7 +237,7 @@ async function refreshBoot() {
 /* ---------------- router ---------------- */
 const routes = {
   overview: vOverview, welcome: vWelcome, channels: vChannels, channel: vChannel, video: vVideo,
-  upload: vUpload, notebook: vNotebook, media: vMedia, telegram: vTelegram, connector: vConnector, activity: vActivity, settings: vSettings,
+  upload: vUpload, notebook: vNotebook, media: vMedia, telegram: vTelegram, github: vGithub, connector: vConnector, activity: vActivity, settings: vSettings,
 };
 let routeToken = 0;
 async function route() {
@@ -1187,6 +1188,91 @@ async function vTelegram() {
   $$('[data-def]').forEach(b => b.onclick = () => save({ default_chat: b.dataset.def }));
   $('#tgRef') && ($('#tgRef').onclick = (e) => busy(e.currentTarget, async () => { try { const r = await api('tg.refresh'); toast(t('tg_found', { n: r.chats.length })); route(); } catch (er) { toast(er.message, 'err'); } }));
   $('#tgTest') && ($('#tgTest').onsubmit = (e) => { e.preventDefault(); busy($('button', e.target), async () => { try { await api('tg.test', Object.fromEntries(new FormData(e.target).entries())); toast(t('tg_sent')); } catch (er) { toast(er.message, 'err'); } }); });
+}
+
+/* ---------- GitHub accounts ---------- */
+async function vGithub() {
+  crumbs([t('nav_github')]);
+  if (!S.boot) await refreshBoot();
+  const st = await api('gh.state');
+  const app = st.app;
+  const permBadges = (p) => Object.entries(p || {}).filter(([k]) => ['contents', 'pull_requests', 'issues', 'actions', 'workflows', 'administration'].includes(k)).map(([k, v]) => `<span class="badge ${v === 'write' ? 'ok' : ''}">${h(k)}: ${h(v)}</span>`).join(' ');
+  const accCard = (a) => `<div class="card" data-acc="${a.id}">
+      <div class="card-head">${a.avatar ? `<img src="${h(a.avatar)}" alt="" style="width:40px;height:40px;border-radius:50%">` : `<span class="ibox">${ic('github')}</span>`}
+        <h3 style="flex-direction:column;align-items:flex-start;gap:2px"><a class="ltr" target="_blank" rel="noopener" href="${h(a.url)}">${h(a.login)}</a><span class="row gap-s">${a.type === 'Organization' ? `<span class="badge ai">${t('gh_org')}</span>` : `<span class="badge">${t('gh_user')}</span>`}${a.via_app ? `<span class="badge ok">${ic('check')}GitHub App</span>` : `<span class="badge warn">${ic('alert')}${t('gh_no_app')}</span>`}${a.has_admin_token ? `<span class="badge">${ic('key')}${t('gh_admin_token')}</span>` : ''}</span></h3>
+        <button class="icon-btn sm" data-repos="${a.id}" title="${t('gh_repos')}">${ic('list')}</button></div>
+      ${a.via_app ? `<div class="row gap-s" style="margin-bottom:12px">${permBadges(a.app_permissions)}</div>${a.repo_selection === 'selected' ? `<p class="muted small" style="margin-top:-4px">${t('gh_selected_repos')}</p>` : ''}` : `<p class="muted small">${t('gh_no_app_hint')}</p>`}
+      <form class="form gh-acc-form" data-id="${a.id}">
+        <div class="field"><span>${t('ai_access')}</span><div class="seg">${['full', 'read', 'none'].map(x => `<label><input type="radio" name="ai_access" value="${x}" ${a.ai_access === x ? 'checked' : ''}>${t('access_' + x)}</label>`).join('')}</div></div>
+        <label class="toggle-row"><span>${t('gh_allow_write')}</span><span class="switch"><input type="checkbox" name="write_access" ${a.write_access ? 'checked' : ''}><i></i></span></label>
+        <div class="grid-2">
+          <label class="field"><span>${t('gh_commit_name')}</span><input name="commit_name" value="${h(a.commit_name_custom || '')}" placeholder="${h(a.commit_name)}"></label>
+          <label class="field"><span>${t('gh_commit_email')}</span><input name="commit_email" dir="ltr" value="${h(a.commit_email_custom || '')}" placeholder="${h(a.commit_email)}"></label>
+        </div>
+        <label class="field"><span>${t('gh_allowed')}</span><input name="allowed_repos" dir="ltr" value="${h((a.allowed_repos || []).join(', '))}" placeholder="Star2D, Safrati"><small>${t('gh_allowed_hint')}</small></label>
+        <label class="field"><span>${t('gh_admin_token')} <span class="badge">${t('optional')}</span></span><input name="pat" type="password" dir="ltr" autocomplete="off" placeholder="${a.has_admin_token ? t('keep_current') : 'github_pat_… / ghp_…'}"><small>${t('gh_admin_hint')}</small></label>
+        <div class="row gap-s"><button class="btn primary sm">${ic('save', 'sm')}${t('save')}</button>${a.has_admin_token ? `<button type="button" class="btn sm ghost" data-rmpat="${a.id}">${t('gh_remove_token')}</button>` : ''}<span class="spacer"></span><button type="button" class="icon-btn sm danger" data-delacc="${a.id}" title="${t('delete')}">${ic('trash')}</button></div>
+      </form></div>`;
+  view.innerHTML = `
+    <div class="page-head"><div><h1>${t('nav_github')}</h1><div class="sub">${t('gh_sub')}</div></div>
+      ${app ? `<div class="actions"><button class="btn" id="ghSync">${ic('refresh', 'sm')}${t('gh_sync')}</button></div>` : ''}</div>
+    ${!st.openssl ? alertBox('error', 'PHP openssl is required.') : ''}
+    <div class="grid g2" style="align-items:start">
+      <div class="stack">
+        <div class="card">
+          <div class="card-head"><span class="ibox">${ic('github')}</span><h3>GitHub App</h3>${app ? `<span class="badge ok">${ic('check')}${t('connected')}</span>` : `<span class="badge warn">${t('gh_not_set')}</span>`}</div>
+          ${app ? `<div class="stack" style="gap:10px">
+              <div class="row between"><span class="muted">${t('name')}</span><b>${h(app.name || '')}</b></div>
+              <div class="row between"><span class="muted">App ID</span><b class="ltr">${h(app.app_id)}</b></div>
+              <div class="row between"><span class="muted">${t('gh_owner')}</span><b class="ltr">${h(app.owner || '')}</b></div>
+              <div class="row gap-s"><a class="btn primary sm" target="_blank" rel="noopener" href="https://github.com/apps/${h(app.slug)}/installations/new">${ic('plus', 'sm')}${t('gh_install_more')}</a><a class="btn sm" target="_blank" rel="noopener" href="${h(app.url || '#')}">${ic('external', 'sm')}${t('open')}</a><span class="spacer"></span><button class="btn sm danger" id="ghAppDel">${t('remove_key')}</button></div>
+              <p class="muted small" style="margin:0">${t('gh_install_hint')}</p></div>`
+            : `<form class="form" id="ghApp">
+              <label class="field"><span>App ID</span><input name="app_id" dir="ltr" inputmode="numeric" placeholder="1234567" required></label>
+              <label class="field"><span>Private key (.pem)</span><textarea name="private_key" dir="ltr" rows="4" placeholder="-----BEGIN RSA PRIVATE KEY-----" required style="font-family:ui-monospace,monospace;font-size:12px"></textarea><input type="file" id="ghPem" accept=".pem,.key,text/plain"><small>${t('gh_pem_hint')}</small></label>
+              <div><button class="btn primary">${ic('save', 'sm')}${t('save')}</button></div></form>`}
+        </div>
+        <div class="card"><div class="card-head"><h3>${ic('info')}${t('tg_howto')}</h3></div>
+          <ol class="howto"><li>${t('gh_h1')}</li><li>${t('gh_h2')}</li><li>${t('gh_h3')}</li><li>${t('gh_h4')}</li><li>${t('gh_h5')}</li></ol></div>
+      </div>
+      <div class="stack">
+        <div class="card"><div class="card-head"><h3>${ic('key')}${t('gh_sessions')}</h3>${st.sessions.length ? `<button class="btn sm danger" id="ghRevAll">${t('revoke_all')}</button>` : ''}</div>
+          ${st.sessions.length ? st.sessions.map(x => `<div class="act"><div class="ibox sm ${x.permission === 'write' ? 'brand' : ''}">${ic('branch')}</div><div class="a-main"><div class="a-title"><b class="ltr">${h(x.account)}</b><span class="badge">${x.permission === 'write' ? t('write') : t('read')}</span></div><div class="muted small ltr">${h(x.repos)}</div><div class="muted small">${t('gh_expires')} ${ago(x.expires_at)}</div></div><button class="btn sm" data-rev="${x.session_id}">${t('revoke')}</button></div>`).join('') : `<p class="muted small" style="margin:0">${t('gh_no_sessions')}</p>`}
+          <p class="muted small" style="margin:10px 0 0">${t('gh_sessions_hint')}</p></div>
+        <div class="card"><div class="card-head"><h3>${ic('plus')}${t('gh_add_token_acc')}</h3></div>
+          <p class="muted small">${t('gh_add_token_hint')}</p>
+          <form class="row nowrap" id="ghPat"><input name="token" type="password" dir="ltr" autocomplete="off" placeholder="github_pat_…"><button class="btn">${t('create')}</button></form></div>
+        <div class="card"><div class="card-head"><h3>${ic('bot')}${t('ask_claude')}</h3></div>
+          <div class="prompt-list">${['ghp1', 'ghp2', 'ghp3', 'ghp4'].map(k => `<button class="prompt" data-copy="${h(t(k))}">${ic('message')}<span>${t(k)}</span></button>`).join('')}</div></div>
+      </div>
+    </div>
+    <div class="section-title"><h2>${t('gh_accounts')}</h2><span class="muted small">${st.accounts.length}</span></div>
+    ${st.accounts.length ? `<div class="grid g2" style="align-items:start">${st.accounts.map(accCard).join('')}</div>` : `<div class="card">${empty('github', t('gh_no_accounts'), t('gh_no_accounts_sub'))}</div>`}`;
+
+  const reload = () => route();
+  $('#ghPem') && ($('#ghPem').onchange = async (e) => { const f = e.target.files[0]; if (f) $('#ghApp').private_key.value = (await f.text()).trim(); });
+  $('#ghApp') && ($('#ghApp').onsubmit = (e) => { e.preventDefault(); busy($('button', e.target), async () => { try { await api('gh.app_save', Object.fromEntries(new FormData(e.target).entries())); toast(t('gh_app_saved')); reload(); } catch (er) { toast(er.message, 'err'); } }); });
+  $('#ghAppDel') && ($('#ghAppDel').onclick = async () => { if (await confirmDlg(t('remove_key'), t('gh_app_remove_q'))) { await api('gh.app_remove'); reload(); } });
+  $('#ghSync') && ($('#ghSync').onclick = (e) => busy(e.currentTarget, async () => { try { await api('gh.sync'); toast(t('synced')); reload(); } catch (er) { toast(er.message, 'err'); } }));
+  $('#ghPat').onsubmit = (e) => { e.preventDefault(); const v = e.target.token.value.trim(); if (!v) return; busy($('button', e.target), async () => { try { const r = await api('gh.account_add_pat', { token: v }); toast(r.login); reload(); } catch (er) { toast(er.message, 'err'); } }); };
+  $('#ghRevAll') && ($('#ghRevAll').onclick = async () => { await api('gh.revoke', { all: 1 }); toast(t('revoked')); reload(); });
+  $$('[data-rev]').forEach(b => b.onclick = async () => { await api('gh.revoke', { session_id: b.dataset.rev }); toast(t('revoked')); reload(); });
+  $$('.gh-acc-form').forEach(f => f.onsubmit = (e) => {
+    e.preventDefault();
+    const d = Object.fromEntries(new FormData(f).entries());
+    d.id = f.dataset.id; d.write_access = f.write_access.checked;
+    if (!d.pat) delete d.pat;
+    busy($('button.primary', f), async () => { try { await api('gh.account_save', d); toast(t('saved')); reload(); } catch (er) { toast(er.message, 'err'); } });
+  });
+  $$('[data-rmpat]').forEach(b => b.onclick = async () => { await api('gh.account_save', { id: b.dataset.rmpat, remove_pat: 1 }); reload(); });
+  $$('[data-delacc]').forEach(b => b.onclick = async () => { if (await confirmDlg(t('delete'), t('gh_delete_acc_q'))) { await api('gh.account_delete', { id: b.dataset.delacc }); reload(); } });
+  $$('[data-repos]').forEach(b => b.onclick = () => busy(b, async () => {
+    const acc = st.accounts.find(x => x.id == b.dataset.repos);
+    try {
+      const r = await tool('github_repos', { account: acc.login, action: 'list' });
+      modal({ title: h(acc.login), icon: 'github', wide: true, body: r.repositories.length ? r.repositories.map(x => `<div class="act"><div class="ibox sm">${ic(x.private ? 'lock' : 'globe')}</div><div class="a-main"><div class="a-title"><a class="ltr" target="_blank" rel="noopener" href="${h(x.url)}">${h(x.full_name)}</a>${x.language ? `<span class="badge">${h(x.language)}</span>` : ''}</div><div class="muted small">${h(x.description || '')} · ${ic('branch', 'sm')} <span class="ltr">${h(x.default_branch)}</span> · ${ago(x.pushed_at)}</div></div></div>`).join('') : `<p class="muted">${t('no_results')}</p>` });
+    } catch (er) { toast(er.message, 'err'); }
+  }));
 }
 
 /* ---------- Connector ---------- */

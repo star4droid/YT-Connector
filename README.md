@@ -27,10 +27,13 @@ Install it on any PHP hosting (Hostinger, cPanel, any VPS), connect one or more 
 5. [Connect to Claude](#connect-to-claude)
 6. [Tools available to the AI](#tools-available-to-the-ai)
 7. [Uploading videos](#uploading-videos)
-8. [AI Notebook](#ai-notebook)
-9. [Security notes](#security-notes)
-10. [Troubleshooting](#troubleshooting)
-11. [Project structure](#project-structure)
+8. [Media sources](#media-sources-pixabay--wikimedia-commons)
+9. [Telegram bot](#telegram-bot)
+10. [GitHub accounts](#github-accounts)
+11. [AI Notebook](#ai-notebook)
+12. [Security notes](#security-notes)
+13. [Troubleshooting](#troubleshooting)
+14. [Project structure](#project-structure)
 
 ---
 
@@ -210,6 +213,27 @@ Notes:
 - Reading messages uses `getUpdates`, which doesn't work while the bot has a webhook set. Use a dedicated bot, or remove the webhook.
 - Files the AI sends from its sandbox are staged on your server and deleted right after Telegram receives them. If a send fails, the file is kept for 6 hours so it can be retried.
 
+## GitHub accounts
+
+Connect several GitHub users and organizations so Claude can work on your code with **real git** (clone, branch, commit, push, pull, merge, rebase, tags) plus pull requests, Actions, issues and releases.
+
+**How it works.** You create one *GitHub App* and install it on each account. The site keeps the App's private key encrypted and, when Claude calls `github_session`, mints a **1‑hour token limited to the repositories Claude asked for**. Claude uses that token with git in its own sandbox (shallow clone, push) — no zip downloads, nothing heavy passes through your hosting. Tokens can be revoked from the dashboard at any time and are revoked automatically when they expire.
+
+**Setup**
+
+1. GitHub → *Settings → Developer settings → GitHub Apps → New GitHub App*.
+   - Homepage URL: your site URL. Webhook: untick **Active**.
+   - Repository permissions → *Read and write*: **Contents, Pull requests, Issues, Actions, Workflows** (optional: Administration, Commit statuses). Metadata stays *Read*.
+   - *Where can this GitHub App be installed?* → **Any account** (needed for organizations and other users you own).
+2. Create the App, note the **App ID**, then *Generate a private key* (downloads a `.pem`).
+3. Dashboard → **GitHub** → paste App ID + the `.pem` content → Save.
+4. Click **Install on an account** for every account / organization (sign in as that account), choose all or selected repositories, then **Refresh installations**.
+5. Per account, optionally set: AI access (full / read / hidden), write switch, commit name & email, an allow-list of repositories, and an **admin token** (fine‑grained PAT) — only needed to create or delete repositories on a *personal* account. The admin token never leaves the server.
+
+**Tools:** `github_accounts`, `github_session`, `github_end_session`, `github_repos` (list, get, branches, create, fork, update, delete, create/delete branch, compare, commits), `github_read`, `github_commit_files` (multi-file commit without cloning), `github_merge`, `github_pr`, `github_actions` (runs, failed logs, dispatch, rerun, cancel, artifacts), `github_issues` (+ releases), `github_api` (any REST endpoint).
+
+Tip: protect your `main` branch on GitHub (*Settings → Branches*) if you want Claude to always go through pull requests.
+
 ## AI Notebook
 
 A journal shown in the dashboard where the AI can store:
@@ -279,6 +303,7 @@ The notebook is optional. The AI writes to it when you ask (for example *"keep a
 │   ├── notebook.php   AI Notebook
 │   ├── media.php      Pixabay & Wikimedia Commons search, preview grid
 │   ├── telegram.php   Telegram Bot API (send, read, files, albums, raw calls)
+│   ├── github.php     GitHub App (JWT, installation tokens, git sessions) + REST helpers
 │   ├── tools.php      MCP tool catalog (shared with the dashboard)
 │   ├── oauth.php      OAuth server helpers
 │   └── i18n.php       translations for server pages

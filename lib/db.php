@@ -203,6 +203,37 @@ function db_migrate(): void
         )",
         "login_attempts (id $pk, ip $str, created_at $int)",
         "cache (k $str PRIMARY KEY, v $txt, expires $int)",
+        "gh_accounts (
+            id $pk,
+            login $str,
+            gh_user_id $int,
+            account_type $str,
+            avatar $txt,
+            installation_id $int,
+            perms_json $txt,
+            repo_selection $str,
+            pat_enc $txt,
+            pat_login $str,
+            inst_token_enc $txt,
+            inst_token_exp $int DEFAULT 0,
+            ai_access $str DEFAULT 'full',
+            write_access $int DEFAULT 1,
+            commit_name $str,
+            commit_email $str,
+            allowed_repos $txt,
+            created_at $int,
+            updated_at $int
+        )",
+        "gh_tokens (
+            id $pk,
+            account_id $int,
+            repos $txt,
+            permission $str,
+            token_enc $txt,
+            expires_at $int,
+            created_at $int,
+            revoked $int DEFAULT 0
+        )",
     ];
     foreach ($tables as $t) {
         db()->exec('CREATE TABLE IF NOT EXISTS ' . $t . $tail);

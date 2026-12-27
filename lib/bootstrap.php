@@ -11,7 +11,7 @@ define('ROOT_DIR', dirname(__DIR__));
 define('DATA_DIR', ROOT_DIR . '/data');
 define('CONFIG_FILE', DATA_DIR . '/config.php');
 define('STAGING_DIR', DATA_DIR . '/staging');
-define('SCHEMA_VERSION', '2');
+define('SCHEMA_VERSION', '3');
 
 error_reporting(E_ALL);
 ini_set('display_errors', '0');
@@ -27,6 +27,7 @@ require_once __DIR__ . '/uploads.php';
 require_once __DIR__ . '/notebook.php';
 require_once __DIR__ . '/media.php';
 require_once __DIR__ . '/telegram.php';
+require_once __DIR__ . '/github.php';
 
 function is_installed(): bool
 {

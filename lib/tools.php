@@ -937,6 +937,422 @@ function tools_catalog(): array
             },
         ],
 
+        /* ---------- GitHub ---------- */
+        [
+            'name' => 'github_accounts', 'title' => 'GitHub: accounts', 'access' => 'none', 'readOnly' => true,
+            'enabled' => 'gh_accounts_any',
+            'description' => 'Lists the GitHub accounts connected to this site (users and organizations), whether each one can be used for git through the GitHub App, its AI access (read / write), commit identity and allowed repositories. Start here, then call github_session to work with real git.',
+            'schema' => S_obj([]),
+            'run' => function ($a, $ctx) {
+                $rows = db_all('SELECT * FROM gh_accounts WHERE installation_id > 0 OR pat_enc IS NOT NULL ORDER BY login');
+                if (empty($ctx['admin'])) $rows = array_values(array_filter($rows, fn($r) => $r['ai_access'] !== 'none'));
+                return ['accounts' => array_map(function ($r) {
+                    $p = gh_account_public($r);
+                    unset($p['commit_name_custom'], $p['commit_email_custom']);
+                    return $p;
+                }, $rows), 'how_to_work' => 'For coding work call github_session (account, repos) to get a 1-hour token, then use git in your sandbox. Use the other github_* tools for PRs, merges, Actions, issues and releases.'];
+            },
+        ],
+        [
+            'name' => 'github_session', 'title' => 'GitHub: start a git session', 'access' => 'none', 'readOnly' => false,
+            'enabled' => 'gh_accounts_any',
+            'description' => 'Issues a short-lived (1 hour) GitHub token limited to the repositories you name, plus ready commands (git identity + shallow clone URL). Use it to run REAL git in your sandbox: clone, branch, commit, push, pull, merge, rebase, cherry-pick, tag… — fastest way to work on code. write=false gives a read-only token. The token is revoked automatically after an hour; call github_end_session when done. Never print the token back to the user.',
+            'schema' => S_obj([
+                'account' => S_str('GitHub login of the account that owns the repositories.'),
+                'repos' => S_arr('Repository names (e.g. ["Star2D","Safrati"]). Max 500.'),
+                'write' => S_bool('Allow push (default true).'),
+                'all_repos' => S_bool('Token for every repository of the installation (only if repos cannot be listed).'),
+            ]),
+            'run' => function ($a, $ctx) {
+                $acc = gh_account($a['account'] ?? null);
+                $write = ($a['write'] ?? true) !== false;
+                gh_access($acc, $write ? 'full' : 'read', $ctx);
+                $res = gh_session($acc, (array)($a['repos'] ?? []), $write, !empty($a['all_repos']));
+                log_activity('mcp', 'github_session', null, ['account' => $acc['login'], 'repos' => $res['repositories'], 'write' => $write]);
+                return $res;
+            },
+        ],
+        [
+            'name' => 'github_end_session', 'title' => 'GitHub: end git session', 'access' => 'none', 'readOnly' => false,
+            'enabled' => 'gh_accounts_any',
+            'description' => 'Revokes a session token from github_session immediately (or all active ones with all=true). Call it when you finished pushing.',
+            'schema' => S_obj(['session_id' => S_int('Session id from github_session.'), 'all' => S_bool('Revoke every active session.')]),
+            'run' => function ($a, $ctx) {
+                $rows = !empty($a['all']) ? db_all('SELECT * FROM gh_tokens WHERE revoked = 0') : db_all('SELECT * FROM gh_tokens WHERE id = ?', [(int)($a['session_id'] ?? 0)]);
+                if (!$rows) throw new UserError('Session not found.');
+                foreach ($rows as $r) gh_revoke_session($r);
+                return ['ok' => true, 'revoked' => count($rows)];
+            },
+        ],
+        [
+            'name' => 'github_repos', 'title' => 'GitHub: repositories', 'access' => 'none', 'readOnly' => false,
+            'enabled' => 'gh_accounts_any',
+            'description' => 'Repository management. list (repos the account can use), get (details, default branch, size), branches (list), create (name, private, description, auto_init), fork (repo, to_org?), update (description, homepage, private, default_branch, has_issues…), delete (confirm=true, only after the user explicitly agrees), create_branch (branch, from), delete_branch (branch, confirm=true), compare (base, head: commits & changed files), commits (recent log of a branch/path).',
+            'schema' => S_obj([
+                'account' => S_str('GitHub login.'),
+                'action' => S_str('list | get | branches | create | fork | update | delete | create_branch | delete_branch | compare | commits', ['enum' => ['list', 'get', 'branches', 'create', 'fork', 'update', 'delete', 'create_branch', 'delete_branch', 'compare', 'commits']]),
+                'repo' => S_str('Repository name or owner/repo.'),
+                'name' => S_str('New repository name (create).'),
+                'private' => S_bool('Private repository (create/update).'),
+                'description' => S_str('Description.'),
+                'auto_init' => S_bool('Create with an initial README (create).'),
+                'branch' => S_str('Branch name.'),
+                'from' => S_str('Source branch / sha for create_branch (default: default branch).'),
+                'base' => S_str('Base for compare.'),
+                'head' => S_str('Head for compare.'),
+                'path' => S_str('Filter commits by path.'),
+                'settings' => ['type' => 'object', 'description' => 'Fields for update (GitHub repo PATCH body).'],
+                'to_org' => S_str('Organization to fork into.'),
+                'confirm' => S_bool('Required true for delete actions.'),
+                'page' => S_int('Page for list (100 per page).'),
+            ], ['action']),
+            'run' => function ($a, $ctx) {
+                $acc = gh_account($a['account'] ?? null);
+                $act = $a['action'];
+                $write = !in_array($act, ['list', 'get', 'branches', 'compare', 'commits'], true);
+                gh_access($acc, $write ? 'full' : 'read', $ctx);
+                if ($act === 'list') {
+                    if (!empty($acc['installation_id'])) {
+                        $d = gh_call($acc, 'GET', '/installation/repositories', null, ['per_page' => 100, 'page' => max(1, (int)($a['page'] ?? 1))])['data'];
+                        $list = $d['repositories'] ?? [];
+                    } else {
+                        $list = gh_call($acc, 'GET', '/user/repos', null, ['per_page' => 100, 'page' => max(1, (int)($a['page'] ?? 1)), 'sort' => 'pushed'])['data'] ?? [];
+                    }
+                    $allowed = gh_allowed($acc);
+                    $out = [];
+                    foreach ($list as $r) {
+                        if ($allowed && !in_array(strtolower($r['name']), $allowed, true) && !in_array(strtolower($r['full_name']), $allowed, true)) continue;
+                        $out[] = ['name' => $r['name'], 'full_name' => $r['full_name'], 'private' => $r['private'], 'default_branch' => $r['default_branch'], 'pushed_at' => $r['pushed_at'], 'size_kb' => $r['size'], 'language' => $r['language'], 'description' => $r['description'], 'url' => $r['html_url']];
+                    }
+                    return ['repositories' => $out, 'count' => count($out)];
+                }
+                if ($act === 'create') {
+                    $name = trim((string)($a['name'] ?? $a['repo'] ?? ''));
+                    if ($name === '') throw new UserError('name is required');
+                    $body = ['name' => $name, 'private' => (bool)($a['private'] ?? true), 'description' => (string)($a['description'] ?? ''), 'auto_init' => (bool)($a['auto_init'] ?? true)];
+                    $isOrg = ($acc['account_type'] ?? '') === 'Organization';
+                    if (!$isOrg && empty($acc['pat_enc'])) throw new UserError('Creating a repository on a personal account needs the optional admin token for ' . $acc['login'] . ' (dashboard → GitHub). GitHub App tokens cannot do this.');
+                    $r = gh_call($acc, 'POST', $isOrg ? '/orgs/' . $acc['login'] . '/repos' : '/user/repos', $body, [], true)['data'];
+                    if (!empty($acc['installation_id']) && ($acc['repo_selection'] ?? 'all') !== 'all') $r['note'] = 'The App is installed on selected repositories only — add this new repository to the installation on GitHub to use github_session with it.';
+                    return ['ok' => true, 'full_name' => $r['full_name'], 'url' => $r['html_url'], 'default_branch' => $r['default_branch'] ?? null, 'note' => $r['note'] ?? null];
+                }
+                [$o, $n] = gh_repo($acc, (string)($a['repo'] ?? ''));
+                $base = "/repos/$o/$n";
+                switch ($act) {
+                    case 'get':
+                        $r = gh_call($acc, 'GET', $base)['data'];
+                        return ['full_name' => $r['full_name'], 'private' => $r['private'], 'default_branch' => $r['default_branch'], 'description' => $r['description'], 'size_kb' => $r['size'], 'language' => $r['language'], 'open_issues' => $r['open_issues_count'], 'stars' => $r['stargazers_count'], 'pushed_at' => $r['pushed_at'], 'url' => $r['html_url'], 'permissions' => $r['permissions'] ?? null];
+                    case 'branches':
+                        $b = gh_call($acc, 'GET', "$base/branches", null, ['per_page' => 100])['data'];
+                        return ['branches' => array_map(fn($x) => ['name' => $x['name'], 'sha' => $x['commit']['sha'], 'protected' => $x['protected'] ?? false], $b)];
+                    case 'commits':
+                        $q = ['per_page' => 30];
+                        if (!empty($a['branch'])) $q['sha'] = $a['branch'];
+                        if (!empty($a['path'])) $q['path'] = $a['path'];
+                        $c = gh_call($acc, 'GET', "$base/commits", null, $q)['data'];
+                        return ['commits' => array_map(fn($x) => ['sha' => substr($x['sha'], 0, 10), 'message' => str_limit(strtok($x['commit']['message'], "\n") ?: '', 120), 'author' => $x['commit']['author']['name'] ?? '', 'date' => $x['commit']['author']['date'] ?? ''], $c)];
+                    case 'compare':
+                        $c = gh_call($acc, 'GET', "$base/compare/" . rawurlencode((string)$a['base']) . '...' . rawurlencode((string)$a['head']))['data'];
+                        return ['status' => $c['status'], 'ahead_by' => $c['ahead_by'], 'behind_by' => $c['behind_by'], 'commits' => array_map(fn($x) => substr($x['sha'], 0, 10) . ' ' . str_limit(strtok($x['commit']['message'], "\n") ?: '', 100), array_slice($c['commits'], -50)), 'files' => array_map(fn($f) => ['file' => $f['filename'], 'status' => $f['status'], '+' => $f['additions'], '-' => $f['deletions']], array_slice($c['files'] ?? [], 0, 300))];
+                    case 'fork':
+                        $r = gh_call($acc, 'POST', "$base/forks", !empty($a['to_org']) ? ['organization' => $a['to_org']] : new stdClass(), [], true)['data'];
+                        return ['ok' => true, 'full_name' => $r['full_name'], 'url' => $r['html_url']];
+                    case 'update':
+                        $body = is_array($a['settings'] ?? null) ? $a['settings'] : [];
+                        foreach (['description', 'private'] as $k) if (isset($a[$k])) $body[$k] = $a[$k];
+                        if (!$body) throw new UserError('Nothing to update.');
+                        $r = gh_call($acc, 'PATCH', $base, $body, [], true)['data'];
+                        return ['ok' => true, 'full_name' => $r['full_name']];
+                    case 'delete':
+                        if (($a['confirm'] ?? false) !== true) throw new UserError('Deleting a repository is permanent. Set confirm=true only after the user explicitly approved deleting ' . "$o/$n.");
+                        gh_call($acc, 'DELETE', $base, null, [], true);
+                        return ['ok' => true, 'deleted' => "$o/$n"];
+                    case 'create_branch':
+                        if (empty($a['branch'])) throw new UserError('branch is required');
+                        $from = $a['from'] ?? gh_call($acc, 'GET', $base)['data']['default_branch'];
+                        $sha = preg_match('/^[0-9a-f]{40}$/', (string)$from) ? $from : gh_call($acc, 'GET', "$base/git/ref/heads/" . rawurlencode((string)$from))['data']['object']['sha'];
+                        gh_call($acc, 'POST', "$base/git/refs", ['ref' => 'refs/heads/' . $a['branch'], 'sha' => $sha]);
+                        return ['ok' => true, 'branch' => $a['branch'], 'from' => $from, 'sha' => $sha];
+                    case 'delete_branch':
+                        if (($a['confirm'] ?? false) !== true) throw new UserError('Set confirm=true to delete the branch.');
+                        gh_call($acc, 'DELETE', "$base/git/refs/heads/" . rawurlencode((string)$a['branch']));
+                        return ['ok' => true, 'deleted_branch' => $a['branch']];
+                }
+                throw new UserError('Unknown action');
+            },
+        ],
+        [
+            'name' => 'github_read', 'title' => 'GitHub: read files', 'access' => 'none', 'readOnly' => true,
+            'enabled' => 'gh_accounts_any',
+            'description' => 'Reads a file or lists a folder of a repository without cloning (quick look). path empty = root. For a full recursive file list set tree=true. For real work on many files prefer github_session + git clone.',
+            'schema' => S_obj([
+                'account' => S_str('GitHub login.'),
+                'repo' => S_str('Repository name or owner/repo.'),
+                'path' => S_str('File or folder path.'),
+                'ref' => S_str('Branch, tag or sha (default branch if omitted).'),
+                'tree' => S_bool('Return the whole recursive file tree (paths + sizes).'),
+            ], ['repo']),
+            'run' => function ($a, $ctx) {
+                $acc = gh_account($a['account'] ?? null);
+                gh_access($acc, 'read', $ctx);
+                [$o, $n] = gh_repo($acc, (string)$a['repo']);
+                $q = !empty($a['ref']) ? ['ref' => $a['ref']] : [];
+                if (!empty($a['tree'])) {
+                    $ref = $a['ref'] ?? gh_call($acc, 'GET', "/repos/$o/$n")['data']['default_branch'];
+                    $t = gh_call($acc, 'GET', "/repos/$o/$n/git/trees/" . rawurlencode((string)$ref), null, ['recursive' => 1])['data'];
+                    $files = array_map(fn($x) => $x['path'] . ($x['type'] === 'tree' ? '/' : ' (' . ($x['size'] ?? 0) . ' B)'), array_slice($t['tree'] ?? [], 0, 5000));
+                    return ['ref' => $ref, 'truncated' => $t['truncated'] ?? false, 'count' => count($t['tree'] ?? []), 'paths' => $files];
+                }
+                $path = trim((string)($a['path'] ?? ''), '/');
+                $d = gh_call($acc, 'GET', "/repos/$o/$n/contents/" . str_replace('%2F', '/', rawurlencode($path)), null, $q)['data'];
+                if (isset($d[0]) || $d === []) {
+                    return ['path' => $path ?: '/', 'entries' => array_map(fn($e) => ['name' => $e['name'], 'type' => $e['type'], 'size' => $e['size'] ?? 0], $d)];
+                }
+                if (($d['encoding'] ?? '') === 'base64' && isset($d['content'])) $raw = base64_decode($d['content']);
+                else $raw = base64_decode(gh_call($acc, 'GET', "/repos/$o/$n/git/blobs/" . $d['sha'])['data']['content'] ?? '');
+                $binary = !mb_check_encoding($raw, 'UTF-8') || preg_match('/[\x00-\x08\x0E-\x1F]/', substr($raw, 0, 8000));
+                return ['path' => $d['path'], 'size' => $d['size'], 'sha' => $d['sha'], 'binary' => (bool)$binary, 'content' => $binary ? null : mb_substr($raw, 0, 300000), 'truncated' => !$binary && mb_strlen($raw) > 300000];
+            },
+        ],
+        [
+            'name' => 'github_commit_files', 'title' => 'GitHub: commit files (no clone)', 'access' => 'none', 'readOnly' => false,
+            'enabled' => 'gh_accounts_any',
+            'description' => 'Creates ONE commit with any number of file additions / edits / deletions directly through the API (no clone needed) — good for quick edits. changes: [{"path":"src/a.js","content":"…"}, {"path":"img.png","base64":"…"}, {"path":"old.txt","delete":true}]. If branch does not exist it is created from from_branch (default branch). Uses the account\'s commit name/email.',
+            'schema' => S_obj([
+                'account' => S_str('GitHub login.'),
+                'repo' => S_str('Repository.'),
+                'branch' => S_str('Target branch.'),
+                'message' => S_str('Commit message.'),
+                'changes' => ['type' => 'array', 'description' => 'File changes.', 'items' => ['type' => 'object']],
+                'from_branch' => S_str('Base when creating a new branch.'),
+            ], ['repo', 'branch', 'message', 'changes']),
+            'run' => function ($a, $ctx) {
+                $acc = gh_account($a['account'] ?? null);
+                gh_access($acc, 'full', $ctx);
+                [$o, $n] = gh_repo($acc, (string)$a['repo']);
+                $r = gh_commit_files($acc, $o, $n, (string)$a['branch'], (string)$a['message'], (array)$a['changes'], $a['from_branch'] ?? null);
+                log_activity('mcp', 'github_commit', null, ['repo' => "$o/$n", 'branch' => $a['branch'], 'commit' => $r['commit'], 'files' => $r['files']]);
+                return $r;
+            },
+        ],
+        [
+            'name' => 'github_merge', 'title' => 'GitHub: merge branches', 'access' => 'none', 'readOnly' => false,
+            'enabled' => 'gh_accounts_any',
+            'description' => 'Merges head (branch or sha) into base on GitHub (like git merge, creates a merge commit). Returns "already up to date" when nothing to merge, or the conflict error. To merge a pull request use github_pr action=merge.',
+            'schema' => S_obj([
+                'account' => S_str('GitHub login.'),
+                'repo' => S_str('Repository.'),
+                'base' => S_str('Branch receiving the changes.'),
+                'head' => S_str('Branch or sha to merge in.'),
+                'message' => S_str('Merge commit message.'),
+            ], ['repo', 'base', 'head']),
+            'run' => function ($a, $ctx) {
+                $acc = gh_account($a['account'] ?? null);
+                gh_access($acc, 'full', $ctx);
+                [$o, $n] = gh_repo($acc, (string)$a['repo']);
+                $body = ['base' => $a['base'], 'head' => $a['head']];
+                if (!empty($a['message'])) $body['commit_message'] = $a['message'];
+                try {
+                    $r = gh_call($acc, 'POST', "/repos/$o/$n/merges", $body);
+                } catch (UserError $e) {
+                    if (strpos($e->getMessage(), '409') !== false) throw new UserError('Merge conflict between ' . $a['head'] . ' and ' . $a['base'] . '. Resolve it with git (github_session), then push.');
+                    throw $e;
+                }
+                if ($r['status'] === 204) return ['ok' => true, 'result' => 'already up to date'];
+                log_activity('mcp', 'github_merge', null, ['repo' => "$o/$n", 'base' => $a['base'], 'head' => $a['head']]);
+                return ['ok' => true, 'commit' => $r['data']['sha'] ?? null, 'url' => $r['data']['html_url'] ?? null];
+            },
+        ],
+        [
+            'name' => 'github_pr', 'title' => 'GitHub: pull requests', 'access' => 'none', 'readOnly' => false,
+            'enabled' => 'gh_accounts_any',
+            'description' => 'Pull requests: list (state open|closed|all), get (number: details + changed files), create (title, head, base, body, draft), update (number, title/body/base/state), merge (number, method merge|squash|rebase, title?, message?), comment (number, body), review (number, event APPROVE|REQUEST_CHANGES|COMMENT, body), close (number).',
+            'schema' => S_obj([
+                'account' => S_str('GitHub login.'),
+                'repo' => S_str('Repository.'),
+                'action' => S_str('list | get | create | update | merge | comment | review | close', ['enum' => ['list', 'get', 'create', 'update', 'merge', 'comment', 'review', 'close']]),
+                'number' => S_int('PR number.'),
+                'title' => S_str('Title.'),
+                'body' => S_str('Description / comment / review text.'),
+                'head' => S_str('Source branch (create). Use owner:branch for forks.'),
+                'base' => S_str('Target branch.'),
+                'draft' => S_bool('Create as draft.'),
+                'state' => S_str('open | closed | all'),
+                'method' => S_str('merge | squash | rebase', ['enum' => ['merge', 'squash', 'rebase']]),
+                'message' => S_str('Merge commit message.'),
+                'event' => S_str('APPROVE | REQUEST_CHANGES | COMMENT'),
+            ], ['repo', 'action']),
+            'run' => function ($a, $ctx) {
+                $acc = gh_account($a['account'] ?? null);
+                $act = $a['action'];
+                gh_access($acc, in_array($act, ['list', 'get'], true) ? 'read' : 'full', $ctx);
+                [$o, $n] = gh_repo($acc, (string)$a['repo']);
+                $base = "/repos/$o/$n/pulls";
+                $num = (int)($a['number'] ?? 0);
+                $pr = fn($p) => ['number' => $p['number'], 'title' => $p['title'], 'state' => $p['state'], 'draft' => $p['draft'] ?? false, 'head' => $p['head']['ref'] ?? null, 'base' => $p['base']['ref'] ?? null, 'author' => $p['user']['login'] ?? null, 'mergeable' => $p['mergeable'] ?? null, 'url' => $p['html_url']];
+                switch ($act) {
+                    case 'list':
+                        return ['pulls' => array_map($pr, gh_call($acc, 'GET', $base, null, ['state' => $a['state'] ?? 'open', 'per_page' => 50])['data'])];
+                    case 'get':
+                        $p = gh_call($acc, 'GET', "$base/$num")['data'];
+                        $files = gh_call($acc, 'GET', "$base/$num/files", null, ['per_page' => 100])['data'];
+                        return $pr($p) + ['body' => $p['body'], 'commits' => $p['commits'] ?? null, 'files' => array_map(fn($f) => ['file' => $f['filename'], 'status' => $f['status'], '+' => $f['additions'], '-' => $f['deletions']], $files)];
+                    case 'create':
+                        $p = gh_call($acc, 'POST', $base, ['title' => (string)($a['title'] ?? ''), 'head' => (string)($a['head'] ?? ''), 'base' => (string)($a['base'] ?? 'main'), 'body' => (string)($a['body'] ?? ''), 'draft' => (bool)($a['draft'] ?? false)])['data'];
+                        return ['ok' => true] + $pr($p);
+                    case 'update':
+                        $body = array_filter(['title' => $a['title'] ?? null, 'body' => $a['body'] ?? null, 'base' => $a['base'] ?? null, 'state' => $a['state'] ?? null], fn($v) => $v !== null);
+                        return ['ok' => true] + $pr(gh_call($acc, 'PATCH', "$base/$num", $body)['data']);
+                    case 'merge':
+                        $body = ['merge_method' => $a['method'] ?? 'merge'];
+                        if (!empty($a['title'])) $body['commit_title'] = $a['title'];
+                        if (!empty($a['message'])) $body['commit_message'] = $a['message'];
+                        $r = gh_call($acc, 'PUT', "$base/$num/merge", $body)['data'];
+                        log_activity('mcp', 'github_pr_merge', null, ['repo' => "$o/$n", 'pr' => $num]);
+                        return ['ok' => (bool)($r['merged'] ?? false), 'sha' => $r['sha'] ?? null, 'message' => $r['message'] ?? null];
+                    case 'comment':
+                        $c = gh_call($acc, 'POST', "/repos/$o/$n/issues/$num/comments", ['body' => (string)($a['body'] ?? '')])['data'];
+                        return ['ok' => true, 'url' => $c['html_url'] ?? null];
+                    case 'review':
+                        $r = gh_call($acc, 'POST', "$base/$num/reviews", ['event' => $a['event'] ?? 'COMMENT', 'body' => (string)($a['body'] ?? '')])['data'];
+                        return ['ok' => true, 'state' => $r['state'] ?? null];
+                    case 'close':
+                        return ['ok' => true] + $pr(gh_call($acc, 'PATCH', "$base/$num", ['state' => 'closed'])['data']);
+                }
+                throw new UserError('Unknown action');
+            },
+        ],
+        [
+            'name' => 'github_actions', 'title' => 'GitHub: Actions (CI)', 'access' => 'none', 'readOnly' => false,
+            'enabled' => 'gh_accounts_any',
+            'description' => 'GitHub Actions: workflows (list), runs (recent runs, optional branch/workflow filter), run (run_id: status + jobs and failed steps), logs (run_id: text of failed job logs, tail), dispatch (workflow file name or id, ref, inputs), rerun (run_id, failed_only), cancel (run_id), artifacts (run_id).',
+            'schema' => S_obj([
+                'account' => S_str('GitHub login.'),
+                'repo' => S_str('Repository.'),
+                'action' => S_str('workflows | runs | run | logs | dispatch | rerun | cancel | artifacts', ['enum' => ['workflows', 'runs', 'run', 'logs', 'dispatch', 'rerun', 'cancel', 'artifacts']]),
+                'run_id' => S_int('Run id.'),
+                'workflow' => S_str('Workflow file name (build.yml) or id.'),
+                'ref' => S_str('Branch for dispatch (default: default branch).'),
+                'inputs' => ['type' => 'object', 'description' => 'workflow_dispatch inputs.'],
+                'branch' => S_str('Filter runs by branch.'),
+                'failed_only' => S_bool('Rerun only failed jobs.'),
+            ], ['repo', 'action']),
+            'run' => function ($a, $ctx) {
+                $acc = gh_account($a['account'] ?? null);
+                $act = $a['action'];
+                gh_access($acc, in_array($act, ['dispatch', 'rerun', 'cancel'], true) ? 'full' : 'read', $ctx);
+                [$o, $n] = gh_repo($acc, (string)$a['repo']);
+                $base = "/repos/$o/$n/actions";
+                $rid = (int)($a['run_id'] ?? 0);
+                switch ($act) {
+                    case 'workflows':
+                        return ['workflows' => array_map(fn($w) => ['id' => $w['id'], 'name' => $w['name'], 'file' => basename($w['path']), 'state' => $w['state']], gh_call($acc, 'GET', "$base/workflows")['data']['workflows'] ?? [])];
+                    case 'runs':
+                        $q = ['per_page' => 20];
+                        if (!empty($a['branch'])) $q['branch'] = $a['branch'];
+                        $path = !empty($a['workflow']) ? "$base/workflows/" . rawurlencode((string)$a['workflow']) . '/runs' : "$base/runs";
+                        return ['runs' => array_map(fn($r) => ['id' => $r['id'], 'name' => $r['name'], 'branch' => $r['head_branch'], 'status' => $r['status'], 'conclusion' => $r['conclusion'], 'event' => $r['event'], 'commit' => substr($r['head_sha'], 0, 10), 'created_at' => $r['created_at'], 'url' => $r['html_url']], gh_call($acc, 'GET', $path, null, $q)['data']['workflow_runs'] ?? [])];
+                    case 'run':
+                        $r = gh_call($acc, 'GET', "$base/runs/$rid")['data'];
+                        $jobs = gh_call($acc, 'GET', "$base/runs/$rid/jobs")['data']['jobs'] ?? [];
+                        return ['id' => $r['id'], 'status' => $r['status'], 'conclusion' => $r['conclusion'], 'url' => $r['html_url'], 'jobs' => array_map(fn($j) => ['id' => $j['id'], 'name' => $j['name'], 'status' => $j['status'], 'conclusion' => $j['conclusion'], 'failed_steps' => array_values(array_map(fn($s) => $s['name'], array_filter($j['steps'] ?? [], fn($s) => ($s['conclusion'] ?? '') === 'failure')))], $jobs)];
+                    case 'logs':
+                        $jobs = gh_call($acc, 'GET', "$base/runs/$rid/jobs")['data']['jobs'] ?? [];
+                        $out = [];
+                        foreach ($jobs as $j) {
+                            if (!in_array($j['conclusion'] ?? '', ['failure', 'cancelled', 'timed_out'], true) && count($jobs) > 1) continue;
+                            $r = http_request('GET', GH_API . "/repos/$o/$n/actions/jobs/{$j['id']}/logs", ['follow' => true, 'timeout' => 60, 'headers' => ['Authorization: ' . gh_auth($acc), 'User-Agent: ' . GH_UA, 'Accept: application/vnd.github+json']]);
+                            $txt = preg_replace('/^\d{4}-\d\d-\d\dT[\d:.]+Z /m', '', $r['body']);
+                            $out[] = ['job' => $j['name'], 'conclusion' => $j['conclusion'], 'log_tail' => mb_substr($txt, -15000)];
+                        }
+                        return ['logs' => $out];
+                    case 'dispatch':
+                        if (empty($a['workflow'])) throw new UserError('workflow is required');
+                        $ref = $a['ref'] ?? gh_call($acc, 'GET', "/repos/$o/$n")['data']['default_branch'];
+                        gh_call($acc, 'POST', "$base/workflows/" . rawurlencode((string)$a['workflow']) . '/dispatches', ['ref' => $ref, 'inputs' => (object)($a['inputs'] ?? [])]);
+                        return ['ok' => true, 'note' => 'Started. Check with action=runs in a few seconds.'];
+                    case 'rerun':
+                        gh_call($acc, 'POST', "$base/runs/$rid/" . (!empty($a['failed_only']) ? 'rerun-failed-jobs' : 'rerun'));
+                        return ['ok' => true];
+                    case 'cancel':
+                        gh_call($acc, 'POST', "$base/runs/$rid/cancel");
+                        return ['ok' => true];
+                    case 'artifacts':
+                        return ['artifacts' => array_map(fn($x) => ['id' => $x['id'], 'name' => $x['name'], 'size' => $x['size_in_bytes'], 'expired' => $x['expired']], gh_call($acc, 'GET', "$base/runs/$rid/artifacts")['data']['artifacts'] ?? []), 'note' => 'Download an artifact in your sandbox with the github_session token: curl -L -H "Authorization: Bearer TOKEN" ' . GH_API . "/repos/$o/$n/actions/artifacts/ID/zip -o a.zip"];
+                }
+                throw new UserError('Unknown action');
+            },
+        ],
+        [
+            'name' => 'github_issues', 'title' => 'GitHub: issues & releases', 'access' => 'none', 'readOnly' => false,
+            'enabled' => 'gh_accounts_any',
+            'description' => 'Issues: list, get (with comments), create (title, body, labels), update (number, title/body/state/labels), comment (number, body). Releases: releases (list), release_create (tag, name, body, target branch, draft, prerelease) — upload release files from your sandbox with the github_session token to the returned upload_url.',
+            'schema' => S_obj([
+                'account' => S_str('GitHub login.'),
+                'repo' => S_str('Repository.'),
+                'action' => S_str('list | get | create | update | comment | releases | release_create', ['enum' => ['list', 'get', 'create', 'update', 'comment', 'releases', 'release_create']]),
+                'number' => S_int('Issue number.'),
+                'title' => S_str('Title / release name.'),
+                'body' => S_str('Body / comment / release notes.'),
+                'state' => S_str('open | closed | all'),
+                'labels' => S_arr('Labels.'),
+                'tag' => S_str('Release tag, e.g. v1.2.0.'),
+                'target' => S_str('Branch or sha for the release tag.'),
+                'draft' => S_bool('Draft release.'),
+                'prerelease' => S_bool('Pre-release.'),
+            ], ['repo', 'action']),
+            'run' => function ($a, $ctx) {
+                $acc = gh_account($a['account'] ?? null);
+                $act = $a['action'];
+                gh_access($acc, in_array($act, ['list', 'get', 'releases'], true) ? 'read' : 'full', $ctx);
+                [$o, $n] = gh_repo($acc, (string)$a['repo']);
+                $base = "/repos/$o/$n";
+                $num = (int)($a['number'] ?? 0);
+                $is = fn($i) => ['number' => $i['number'], 'title' => $i['title'], 'state' => $i['state'], 'labels' => array_map(fn($l) => $l['name'], $i['labels'] ?? []), 'author' => $i['user']['login'] ?? null, 'comments' => $i['comments'] ?? 0, 'url' => $i['html_url'], 'is_pr' => isset($i['pull_request'])];
+                switch ($act) {
+                    case 'list': return ['issues' => array_map($is, gh_call($acc, 'GET', "$base/issues", null, ['state' => $a['state'] ?? 'open', 'per_page' => 50])['data'])];
+                    case 'get':
+                        $i = gh_call($acc, 'GET', "$base/issues/$num")['data'];
+                        $c = gh_call($acc, 'GET', "$base/issues/$num/comments", null, ['per_page' => 50])['data'];
+                        return $is($i) + ['body' => $i['body'], 'thread' => array_map(fn($x) => ['author' => $x['user']['login'] ?? '', 'body' => $x['body'], 'date' => $x['created_at']], $c)];
+                    case 'create': return ['ok' => true] + $is(gh_call($acc, 'POST', "$base/issues", array_filter(['title' => (string)($a['title'] ?? ''), 'body' => $a['body'] ?? null, 'labels' => $a['labels'] ?? null], fn($v) => $v !== null))['data']);
+                    case 'update': return ['ok' => true] + $is(gh_call($acc, 'PATCH', "$base/issues/$num", array_filter(['title' => $a['title'] ?? null, 'body' => $a['body'] ?? null, 'state' => $a['state'] ?? null, 'labels' => $a['labels'] ?? null], fn($v) => $v !== null))['data']);
+                    case 'comment': $c = gh_call($acc, 'POST', "$base/issues/$num/comments", ['body' => (string)($a['body'] ?? '')])['data']; return ['ok' => true, 'url' => $c['html_url'] ?? null];
+                    case 'releases': return ['releases' => array_map(fn($r) => ['id' => $r['id'], 'tag' => $r['tag_name'], 'name' => $r['name'], 'draft' => $r['draft'], 'prerelease' => $r['prerelease'], 'published_at' => $r['published_at'], 'assets' => array_map(fn($x) => $x['name'], $r['assets'] ?? []), 'url' => $r['html_url']], gh_call($acc, 'GET', "$base/releases", null, ['per_page' => 20])['data'])];
+                    case 'release_create':
+                        if (empty($a['tag'])) throw new UserError('tag is required');
+                        $r = gh_call($acc, 'POST', "$base/releases", array_filter(['tag_name' => $a['tag'], 'name' => $a['title'] ?? $a['tag'], 'body' => $a['body'] ?? '', 'target_commitish' => $a['target'] ?? null, 'draft' => (bool)($a['draft'] ?? false), 'prerelease' => (bool)($a['prerelease'] ?? false)], fn($v) => $v !== null))['data'];
+                        return ['ok' => true, 'id' => $r['id'], 'url' => $r['html_url'], 'upload_url' => preg_replace('/\{.*\}$/', '', $r['upload_url']), 'upload_hint' => 'curl -X POST -H "Authorization: Bearer TOKEN" -H "Content-Type: application/octet-stream" --data-binary @app.apk "UPLOAD_URL?name=app.apk"'];
+                }
+                throw new UserError('Unknown action');
+            },
+        ],
+        [
+            'name' => 'github_api', 'title' => 'GitHub: raw API call', 'access' => 'none', 'readOnly' => false,
+            'enabled' => 'gh_accounts_any',
+            'description' => 'Calls any GitHub REST endpoint for full control (https://docs.github.com/rest), e.g. GET /repos/{owner}/{repo}/contents/…, PUT /repos/…/collaborators/{user}, POST /repos/…/hooks, GET /search/code?q=…. Uses the account\'s installation token (or its admin token with use_admin_token=true). Destructive calls (DELETE…) only after the user explicitly agrees.',
+            'schema' => S_obj([
+                'account' => S_str('GitHub login.'),
+                'method' => S_str('GET | POST | PUT | PATCH | DELETE', ['enum' => ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']]),
+                'path' => S_str('Path starting with /, e.g. /repos/OWNER/REPO/branches'),
+                'query' => ['type' => 'object', 'description' => 'Query string parameters.'],
+                'body' => ['type' => 'object', 'description' => 'JSON body.'],
+                'use_admin_token' => S_bool('Use the account admin token (PAT) instead of the App token.'),
+            ], ['method', 'path']),
+            'run' => function ($a, $ctx) {
+                $acc = gh_account($a['account'] ?? null);
+                $m = strtoupper((string)$a['method']);
+                gh_access($acc, $m === 'GET' ? 'read' : 'full', $ctx);
+                $path = '/' . ltrim((string)$a['path'], '/');
+                if (preg_match('#^/repos/([^/]+)/([^/?]+)#', $path, $mm)) gh_repo($acc, $mm[1] . '/' . $mm[2]);
+                if (preg_match('#^/(app|installation)(/|$)#', $path) && $path !== '/installation/repositories') throw new UserError('App-level endpoints are not available through this tool.');
+                $r = gh_call($acc, $m, $path, isset($a['body']) ? (object)$a['body'] : null, is_array($a['query'] ?? null) ? $a['query'] : [], !empty($a['use_admin_token']));
+                $json = json_encode($r['data'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+                if ($json !== false && strlen($json) > 200000) return ['status' => $r['status'], 'truncated' => true, 'data_json' => substr($json, 0, 200000)];
+                return ['status' => $r['status'], 'data' => $r['data']];
+            },
+        ],
+
         /* ---------- AI notebook ---------- */
         [
             'name' => 'notebook_write', 'title' => 'Write to AI Notebook', 'access' => 'none', 'readOnly' => false,

@@ -345,6 +345,84 @@ try {
             log_activity('web', 'telegram_test_message', null, ['chat' => $chat]);
             json_out(tg_sent_public($r));
 
+        /* ---------------- GitHub ---------------- */
+        case 'gh.state':
+            $app = json_decode((string)setting('gh_app', 'null'), true);
+            json_out([
+                'app' => gh_app_id() ? ($app ?: []) + ['app_id' => gh_app_id()] : null,
+                'accounts' => array_map('gh_account_public', db_all('SELECT * FROM gh_accounts ORDER BY login')),
+                'sessions' => gh_sessions_active(),
+                'synced_at' => (int)setting('gh_synced_at', '0'),
+                'openssl' => extension_loaded('openssl'),
+            ]);
+
+        case 'gh.app_save':
+            $appId = trim((string)($in['app_id'] ?? ''));
+            $pem = trim((string)($in['private_key'] ?? ''));
+            if ($appId === '' || $pem === '') throw new UserError('App ID and private key are required.');
+            if (strpos($pem, 'PRIVATE KEY') === false) throw new UserError('The private key must be the content of the .pem file (-----BEGIN RSA PRIVATE KEY----- …).');
+            $info = gh_app_info($appId, $pem);
+            setting_set('gh_app_id', $appId);
+            setting_set('gh_app_key_enc', encrypt_str($pem));
+            setting_set('gh_app', json_encode(['name' => $info['name'] ?? '', 'slug' => $info['slug'] ?? '', 'owner' => $info['owner']['login'] ?? '', 'url' => $info['html_url'] ?? '', 'permissions' => $info['permissions'] ?? []], JSON_UNESCAPED_UNICODE));
+            gh_sync_installations();
+            log_activity('web', 'github_app_saved', null, ['app' => $info['slug'] ?? $appId]);
+            json_out(['ok' => true]);
+
+        case 'gh.app_remove':
+            foreach (['gh_app_id', 'gh_app_key_enc', 'gh_app'] as $k) setting_set($k, '');
+            db_exec('UPDATE gh_accounts SET installation_id = NULL, perms_json = NULL, inst_token_enc = NULL, inst_token_exp = 0');
+            db_exec('DELETE FROM gh_accounts WHERE pat_enc IS NULL');
+            json_out(['ok' => true]);
+
+        case 'gh.sync':
+            gh_sync_installations();
+            json_out(['ok' => true]);
+
+        case 'gh.account_save':
+            $acc = db_one('SELECT * FROM gh_accounts WHERE id = ?', [(int)($in['id'] ?? 0)]);
+            if (!$acc) throw new UserError('Account not found');
+            $u = ['updated_at' => time()];
+            if (isset($in['ai_access']) && in_array($in['ai_access'], ['none', 'read', 'full'], true)) $u['ai_access'] = $in['ai_access'];
+            if (isset($in['write_access'])) $u['write_access'] = $in['write_access'] ? 1 : 0;
+            foreach (['commit_name', 'commit_email', 'allowed_repos'] as $k) if (isset($in[$k])) $u[$k] = trim((string)$in[$k]) ?: null;
+            if (!empty($u['commit_email']) && !filter_var($u['commit_email'], FILTER_VALIDATE_EMAIL)) throw new UserError('Invalid commit email.');
+            if (!empty($in['remove_pat'])) { $u['pat_enc'] = null; $u['pat_login'] = null; }
+            if (!empty($in['pat'])) {
+                $me = gh_request('GET', '/user', 'Bearer ' . trim((string)$in['pat']))['data'];
+                $u['pat_enc'] = encrypt_str(trim((string)$in['pat']));
+                $u['pat_login'] = $me['login'] ?? null;
+                if (!$acc['gh_user_id']) $u['gh_user_id'] = (int)($me['id'] ?? 0);
+            }
+            db_update('gh_accounts', $u, 'id = ?', [$acc['id']]);
+            log_activity('web', 'github_account_saved', null, ['account' => $acc['login']]);
+            json_out(['account' => gh_account_public(db_one('SELECT * FROM gh_accounts WHERE id = ?', [$acc['id']]))]);
+
+        case 'gh.account_add_pat':
+            $tok = trim((string)($in['token'] ?? ''));
+            if ($tok === '') throw new UserError('Token is required.');
+            $me = gh_request('GET', '/user', 'Bearer ' . $tok)['data'];
+            $row = db_one('SELECT * FROM gh_accounts WHERE LOWER(login) = LOWER(?)', [$me['login']]);
+            $data = ['pat_enc' => encrypt_str($tok), 'pat_login' => $me['login'], 'gh_user_id' => (int)$me['id'], 'avatar' => $me['avatar_url'] ?? null, 'updated_at' => time()];
+            if ($row) db_update('gh_accounts', $data, 'id = ?', [$row['id']]);
+            else db_insert('gh_accounts', $data + ['login' => $me['login'], 'account_type' => 'User', 'ai_access' => 'full', 'write_access' => 1, 'created_at' => time()]);
+            log_activity('web', 'github_token_added', null, ['account' => $me['login']]);
+            json_out(['ok' => true, 'login' => $me['login']]);
+
+        case 'gh.account_delete':
+            $acc = db_one('SELECT * FROM gh_accounts WHERE id = ?', [(int)($in['id'] ?? 0)]);
+            if ($acc) {
+                foreach (db_all('SELECT * FROM gh_tokens WHERE account_id = ? AND revoked = 0', [$acc['id']]) as $t) gh_revoke_session($t);
+                db_exec('DELETE FROM gh_accounts WHERE id = ?', [$acc['id']]);
+            }
+            json_out(['ok' => true]);
+
+        case 'gh.revoke':
+            $rows = !empty($in['all']) ? db_all('SELECT * FROM gh_tokens WHERE revoked = 0') : db_all('SELECT * FROM gh_tokens WHERE id = ?', [(int)($in['session_id'] ?? 0)]);
+            foreach ($rows as $r) gh_revoke_session($r);
+            log_activity('web', 'github_sessions_revoked', null, ['count' => count($rows)]);
+            json_out(['ok' => true, 'revoked' => count($rows)]);
+
         /* ---------------- activity ---------------- */
         case 'activity':
             $where = [];
